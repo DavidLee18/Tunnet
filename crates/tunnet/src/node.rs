@@ -141,6 +141,29 @@ enum NodeInner {
     },
 }
 
+fn state_files_present(paths: &StatePaths) -> bool {
+    paths.state_file().is_file()
+        || paths.secrets_file().is_file()
+        || paths.secrets_meta_file().is_file()
+}
+
+/// Load identity. `NotEnrolled` only when the state dir has no state files.
+/// A present file that cannot be unlocked is [`Error::StateLoad`] and keeps
+/// the `load_agent` cause. The seal tier is whatever was written; the env
+/// var does not unwrap a machine-bound DEK.
+fn load_persisted(
+    paths: &StatePaths,
+    policy: tunnet_core::SealPolicy,
+) -> Result<(AgentIdentity, PersistedState, tunnet_core::SealTier)> {
+    match tunnet_core::load_agent(paths, policy) {
+        Ok(loaded) => Ok(loaded),
+        Err(err) if state_files_present(paths) => {
+            Err(Error::StateLoad(format!("load_agent: {err:#}")))
+        }
+        Err(_) => Err(Error::NotEnrolled),
+    }
+}
+
 impl TunnetNode {
     /// Start building a node.
     pub fn builder() -> TunnetNodeBuilder {
@@ -151,9 +174,9 @@ impl TunnetNode {
         let paths = StatePaths::resolve(cfg.state_dir.as_deref());
         let policy = tunnet_core::SealPolicy::from_env_and_flag(false);
 
-        let identity = match tunnet_core::load_agent(&paths, policy) {
-            Ok((id, _, _)) => id,
-            Err(_) => {
+        let (identity, persisted, _) = match load_persisted(&paths, policy) {
+            Ok(loaded) => loaded,
+            Err(Error::NotEnrolled) => {
                 #[cfg(feature = "managed")]
                 {
                     if let (Some(api_key), Some(org_id), Some(network_id)) = (
@@ -183,13 +206,12 @@ impl TunnetNode {
                             runtime: cfg.runtime.clone(),
                         })
                         .await?;
-                        tunnet_core::load_agent(&paths, policy)
-                            .map(|(id, _, _)| id)
-                            .map_err(|_| {
-                                Error::EnrollmentFailed(
-                                    "enrolment succeeded but identity was not persisted".into(),
-                                )
-                            })?
+                        load_persisted(&paths, policy).map_err(|err| match err {
+                            Error::NotEnrolled => Error::EnrollmentFailed(
+                                "enrolment succeeded but identity was not persisted".into(),
+                            ),
+                            other => other,
+                        })?
                     } else {
                         return Err(Error::NotEnrolled);
                     }
@@ -200,9 +222,8 @@ impl TunnetNode {
                     return Err(Error::NotEnrolled);
                 }
             }
+            Err(err) => return Err(err),
         };
-        let (_, persisted, _) =
-            tunnet_core::load_agent(&paths, policy).map_err(Error::from_anyhow)?;
 
         let hostname = cfg
             .hostname
@@ -752,4 +773,162 @@ fn spawn_stream_acceptor(
 
     tracing::info!("SDK unified ALPN acceptor started");
     builder.spawn()
+}
+
+#[cfg(test)]
+mod load_tests {
+    use super::{Error, load_persisted};
+    use tunnet_core::{
+        AgentIdentity, ManagedState, PersistedState, SealPolicy, StatePaths, persist_agent,
+    };
+
+    fn plain_policy() -> SealPolicy {
+        SealPolicy {
+            allow_encrypt: false,
+        }
+    }
+
+    fn temp_paths() -> (tempfile_dir::Guard, StatePaths) {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static N: AtomicU32 = AtomicU32::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("tunnet-sdk-load-{n}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let paths = StatePaths { dir: dir.clone() };
+        (tempfile_dir::Guard(dir), paths)
+    }
+
+    mod tempfile_dir {
+        pub struct Guard(pub std::path::PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+    }
+
+    fn managed() -> PersistedState {
+        PersistedState::Managed(ManagedState {
+            control_url: "http://127.0.0.1:9".into(),
+            network_name: "lab".into(),
+            network_id: uuid::Uuid::nil(),
+            organization_id: "org".into(),
+            enrolled_at: jiff::Timestamp::from_second(1_700_000_000).expect("timestamp"),
+            management_url: None,
+            dashboard_url: None,
+            local_ui: Default::default(),
+        })
+    }
+
+    fn assert_public(msg: &str, banned: &[&str]) {
+        for secret in banned {
+            assert!(!msg.contains(secret), "error text contains a secret value");
+        }
+        let mut run = 0;
+        for c in msg.chars() {
+            if c.is_ascii_hexdigit() {
+                run += 1;
+                assert!(run < 16, "error text contains a hex run");
+            } else {
+                run = 0;
+            }
+        }
+    }
+
+    fn must_fail(
+        result: Result<(AgentIdentity, PersistedState, tunnet_core::SealTier), Error>,
+    ) -> Error {
+        match result {
+            Ok(_) => panic!("expected load to fail"),
+            Err(err) => err,
+        }
+    }
+
+    #[test]
+    fn no_state_is_not_enrolled() {
+        let (_guard, paths) = temp_paths();
+        let err = must_fail(load_persisted(&paths, plain_policy()));
+        assert!(matches!(err, Error::NotEnrolled), "{err}");
+        assert!(err.to_string().contains("no persisted identity"));
+    }
+
+    #[test]
+    fn plaintext_roundtrip_keeps_the_seed() {
+        let (_guard, paths) = temp_paths();
+        let id = AgentIdentity::generate();
+        persist_agent(&paths, &id, managed(), plain_policy()).expect("persist");
+        let (loaded, _, tier) = load_persisted(&paths, plain_policy()).expect("load");
+        assert_eq!(tier, tunnet_core::SealTier::Plaintext);
+        assert_eq!(loaded.secret_bytes, id.secret_bytes);
+    }
+
+    #[test]
+    fn missing_meta_names_the_file() {
+        let (_guard, paths) = temp_paths();
+        let id = AgentIdentity::generate();
+        persist_agent(&paths, &id, managed(), plain_policy()).expect("persist");
+        std::fs::remove_file(paths.secrets_meta_file()).expect("remove meta");
+        let err = must_fail(load_persisted(&paths, plain_policy()));
+        let msg = err.to_string();
+        assert!(matches!(err, Error::StateLoad(_)), "{msg}");
+        assert!(msg.contains("state.enc.meta"), "{msg}");
+        assert!(msg.contains("failed to read"), "{msg}");
+        assert_public(&msg, &[&hex_encode(&id.secret_bytes)]);
+    }
+
+    #[test]
+    fn bad_wrap_is_state_load() {
+        let (_guard, paths) = temp_paths();
+        let id = AgentIdentity::generate();
+        persist_agent(&paths, &id, managed(), plain_policy()).expect("persist");
+        std::fs::write(
+            paths.secrets_meta_file(),
+            r#"{"version":1,"tier":"derived","salt_hex":"00112233445566778899aabbccddeeff","wrapped_dek_hex":"00"}"#,
+        )
+        .expect("meta");
+        let err = must_fail(load_persisted(&paths, plain_policy()));
+        let msg = err.to_string();
+        assert!(matches!(err, Error::StateLoad(_)), "{msg}");
+        assert!(msg.contains("wrapped DEK"), "{msg}");
+        assert_public(
+            &msg,
+            &[
+                &hex_encode(&id.secret_bytes),
+                "00112233445566778899aabbccddeeff",
+            ],
+        );
+    }
+
+    #[test]
+    fn missing_network_id_is_state_load() {
+        let (_guard, paths) = temp_paths();
+        let id = AgentIdentity::generate();
+        persist_agent(&paths, &id, managed(), plain_policy()).expect("persist");
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(paths.state_file()).expect("read"))
+                .expect("json");
+        value.as_object_mut().expect("object").remove("network_id");
+        std::fs::write(
+            paths.state_file(),
+            serde_json::to_vec(&value).expect("bytes"),
+        )
+        .expect("write");
+        let err = must_fail(load_persisted(&paths, plain_policy()));
+        let msg = err.to_string();
+        assert!(matches!(err, Error::StateLoad(_)), "{msg}");
+        assert!(msg.contains("does not match PersistedState"), "{msg}");
+        assert!(msg.contains("missing field `network_id`"), "{msg}");
+        assert_public(&msg, &[&hex_encode(&id.secret_bytes)]);
+    }
+
+    fn hex_encode(bytes: &[u8]) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for byte in bytes {
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0xf) as usize] as char);
+        }
+        out
+    }
 }

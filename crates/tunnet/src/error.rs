@@ -10,6 +10,11 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub enum Error {
     /// No persisted identity; call [`crate::enroll`] or pass API key credentials.
     NotEnrolled,
+    /// State files exist, but `load_agent` could not unlock them.
+    ///
+    /// The string is a path, tier, field name, version, or length. It does not
+    /// contain key material.
+    StateLoad(String),
     /// No peer matches the requested host.
     PeerNotFound(String),
     /// Opening or using a mesh stream failed.
@@ -37,6 +42,7 @@ impl fmt::Display for Error {
                 f,
                 "no persisted identity; run enroll() first or pass api_key credentials"
             ),
+            Self::StateLoad(msg) => write!(f, "{msg}"),
             Self::PeerNotFound(host) => write!(f, "no peer matches host {host}"),
             Self::StreamFailed(msg) => write!(f, "stream failed: {msg}"),
             Self::EnrollmentFailed(msg) => write!(f, "enrollment failed: {msg}"),

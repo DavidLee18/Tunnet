@@ -4,6 +4,7 @@ pub mod cloud_relay_meter;
 #[cfg(feature = "managed")]
 pub mod control;
 pub mod coordinator;
+mod de_error;
 pub mod direct;
 #[cfg(feature = "dns")]
 pub mod dns;

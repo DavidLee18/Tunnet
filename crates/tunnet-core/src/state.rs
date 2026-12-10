@@ -293,9 +293,19 @@ impl PersistedState {
     }
 
     pub fn load(paths: &StatePaths) -> anyhow::Result<Self> {
-        let s = std::fs::read(paths.state_file())
-            .with_context(|| format!("read {}", paths.state_file().display()))?;
-        serde_json::from_slice(&s).context("parse state.json")
+        let file = paths.state_file();
+        let bytes =
+            std::fs::read(&file).with_context(|| format!("failed to read {}", file.display()))?;
+        match crate::de_error::parse_slice(
+            &bytes,
+            &file,
+            "state.json does not match PersistedState",
+        ) {
+            Ok(state) => Ok(state),
+            // Internally tagged enums drop the JSON path. Put the field back
+            // from the schema; the detail string is already value-free.
+            Err(err) => Err(with_field_path(&bytes, err)),
+        }
     }
 
     /// Load state if present; `Ok(None)` when no state file exists yet.
@@ -433,6 +443,165 @@ impl PersistedState {
             }
         }
     }
+}
+
+type FieldCheck = fn(&serde_json::Value) -> bool;
+type FieldSpec = (&'static str, bool, FieldCheck);
+
+/// When serde lost the path, name the first schema field that is missing or invalid.
+fn with_field_path(bytes: &[u8], err: anyhow::Error) -> anyhow::Error {
+    let msg = err.to_string();
+    if msg.contains(" at `") || msg.contains("invalid JSON") {
+        return err;
+    }
+    let Some(field_path) = locate_state_field(bytes) else {
+        return err;
+    };
+    let Some((head, detail)) = msg.rsplit_once(": ") else {
+        return err;
+    };
+    anyhow::anyhow!("{head} at `{field_path}`: {detail}")
+}
+
+fn locate_state_field(bytes: &[u8]) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let obj = value.as_object()?;
+    let mode_name = match obj.get("mode") {
+        None => return Some("mode".to_string()),
+        Some(mode) => match mode.as_str() {
+            Some(name) => name,
+            None => return Some("mode".to_string()),
+        },
+    };
+    match mode_name {
+        "managed" => locate_managed(obj),
+        "direct" => locate_direct(obj),
+        _ => Some("mode".to_string()),
+    }
+}
+
+fn locate_managed(obj: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
+    const FIELDS: &[FieldSpec] = &[
+        ("control_url", true, is_string),
+        ("network_name", true, is_string),
+        ("network_id", true, is_uuid),
+        ("organization_id", true, is_string),
+        ("enrolled_at", true, is_timestamp),
+        ("management_url", false, is_opt_string),
+        ("dashboard_url", false, is_opt_string),
+    ];
+    if let Some(name) = first_problem(obj, FIELDS) {
+        return Some(name);
+    }
+    obj.get("local_ui").and_then(locate_local_ui)
+}
+
+fn locate_direct(obj: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
+    let Some(nets) = obj.get("networks") else {
+        return Some("networks".to_string());
+    };
+    let Some(rows) = nets.as_array() else {
+        return Some("networks".to_string());
+    };
+    for (index, row) in rows.iter().enumerate() {
+        let Some(fields) = row.as_object() else {
+            return Some(format!("networks[{index}]"));
+        };
+        if let Some(name) = locate_direct_row(fields) {
+            return Some(format!("networks[{index}].{name}"));
+        }
+    }
+    None
+}
+
+fn locate_direct_row(obj: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
+    const FIELDS: &[FieldSpec] = &[
+        ("network_name", true, is_string),
+        ("topic_hash", true, is_string),
+        ("network_id", true, is_uuid),
+        ("coordinator", true, is_bool),
+        ("open", false, is_bool),
+        ("hostname", true, is_string),
+        ("coordinator_endpoint_id", false, is_opt_string),
+        ("coordinator_verifying_key", false, is_opt_string),
+        ("network_epoch", false, is_u64),
+        ("genesis", true, is_object),
+        ("self_record", true, is_object),
+        ("namespace_id", false, is_opt_string),
+        ("auto_accept_firewall", false, is_bool),
+        ("created_at", true, is_timestamp),
+    ];
+    first_problem(obj, FIELDS)
+}
+
+fn locate_local_ui(value: &serde_json::Value) -> Option<String> {
+    let Some(obj) = value.as_object() else {
+        return if tunnet_common::local_api::LocalUiPolicy::deserialize(value).is_ok() {
+            None
+        } else {
+            Some("local_ui".to_string())
+        };
+    };
+    for name in [
+        "enabled",
+        "allow_disconnect",
+        "allow_serve",
+        "allow_tunnel",
+        "allow_self_tags",
+    ] {
+        if obj.get(name).is_some_and(|field| !field.is_boolean()) {
+            return Some(format!("local_ui.{name}"));
+        }
+    }
+    if tunnet_common::local_api::LocalUiPolicy::deserialize(value).is_err() {
+        Some("local_ui".to_string())
+    } else {
+        None
+    }
+}
+
+fn first_problem(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    fields: &[FieldSpec],
+) -> Option<String> {
+    for (name, required, ok) in fields {
+        let bad = match obj.get(*name) {
+            None => *required,
+            Some(value) => !ok(value),
+        };
+        if bad {
+            return Some((*name).to_string());
+        }
+    }
+    None
+}
+
+fn is_string(value: &serde_json::Value) -> bool {
+    value.as_str().is_some()
+}
+
+fn is_opt_string(value: &serde_json::Value) -> bool {
+    value.is_null() || value.as_str().is_some()
+}
+
+fn is_bool(value: &serde_json::Value) -> bool {
+    value.is_boolean()
+}
+
+fn is_uuid(value: &serde_json::Value) -> bool {
+    Uuid::deserialize(value).is_ok()
+}
+
+fn is_timestamp(value: &serde_json::Value) -> bool {
+    Timestamp::deserialize(value).is_ok()
+}
+
+fn is_object(value: &serde_json::Value) -> bool {
+    value.is_object()
+}
+
+fn is_u64(value: &serde_json::Value) -> bool {
+    u64::deserialize(value).is_ok()
 }
 
 /// Tokens from `tunnet login` (OAuth PKCE against management).

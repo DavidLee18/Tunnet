@@ -34,6 +34,9 @@ pub struct TunnetNodeBuilder {
     poll_secs: Option<u64>,
     process_name: Option<String>,
     runtime: Option<String>,
+    /// Advertise and accept `tunnet/tunnel/1` so agent keep-alive can mark this node connected.
+    /// Incoming datagrams are drained (no TUN). Default false.
+    advertise_datagram_alpn: bool,
 }
 
 impl TunnetNodeBuilder {
@@ -103,6 +106,16 @@ impl TunnetNodeBuilder {
         self
     }
 
+    /// Advertise and accept datagram tunnel ALPN (`tunnet/tunnel/1`).
+    ///
+    /// Agent keep-alive dials that ALPN. Without it, `tunnet status` shows this SDK node
+    /// as suspended even while `open_stream` works. There is no TUN: accepted datagrams
+    /// are discarded so the QUIC connection stays up.
+    pub fn advertise_datagram_alpn(mut self, advertise: bool) -> Self {
+        self.advertise_datagram_alpn = advertise;
+        self
+    }
+
     /// Resolve paths, enroll if needed, bootstrap the overlay, and return a running node.
     pub async fn start(self) -> Result<TunnetNode> {
         TunnetNode::start(self).await
@@ -129,6 +142,29 @@ enum NodeInner {
     },
 }
 
+fn state_files_present(paths: &StatePaths) -> bool {
+    paths.state_file().is_file()
+        || paths.secrets_file().is_file()
+        || paths.secrets_meta_file().is_file()
+}
+
+/// Load identity. `NotEnrolled` only when the state dir has no state files.
+/// A present file that cannot be unlocked is [`Error::StateLoad`] and keeps
+/// the `load_agent` cause. The seal tier is whatever was written; the env
+/// var does not unwrap a machine-bound DEK.
+fn load_persisted(
+    paths: &StatePaths,
+    policy: tunnet_core::SealPolicy,
+) -> Result<(AgentIdentity, PersistedState, tunnet_core::SealTier)> {
+    match tunnet_core::load_agent(paths, policy) {
+        Ok(loaded) => Ok(loaded),
+        Err(err) if state_files_present(paths) => {
+            Err(Error::StateLoad(format!("load_agent: {err:#}")))
+        }
+        Err(_) => Err(Error::NotEnrolled),
+    }
+}
+
 impl TunnetNode {
     /// Start building a node.
     pub fn builder() -> TunnetNodeBuilder {
@@ -139,9 +175,9 @@ impl TunnetNode {
         let paths = StatePaths::resolve(cfg.state_dir.as_deref());
         let policy = tunnet_core::SealPolicy::from_env_and_flag(false);
 
-        let identity = match tunnet_core::load_agent(&paths, policy) {
-            Ok((id, _, _)) => id,
-            Err(_) => {
+        let (identity, persisted, _) = match load_persisted(&paths, policy) {
+            Ok(loaded) => loaded,
+            Err(Error::NotEnrolled) => {
                 #[cfg(feature = "managed")]
                 {
                     if let (Some(api_key), Some(org_id), Some(network_id)) = (
@@ -171,13 +207,12 @@ impl TunnetNode {
                             runtime: cfg.runtime.clone(),
                         })
                         .await?;
-                        tunnet_core::load_agent(&paths, policy)
-                            .map(|(id, _, _)| id)
-                            .map_err(|_| {
-                                Error::EnrollmentFailed(
-                                    "enrolment succeeded but identity was not persisted".into(),
-                                )
-                            })?
+                        load_persisted(&paths, policy).map_err(|err| match err {
+                            Error::NotEnrolled => Error::EnrollmentFailed(
+                                "enrolment succeeded but identity was not persisted".into(),
+                            ),
+                            other => other,
+                        })?
                     } else {
                         return Err(Error::NotEnrolled);
                     }
@@ -188,9 +223,8 @@ impl TunnetNode {
                     return Err(Error::NotEnrolled);
                 }
             }
+            Err(err) => return Err(err),
         };
-        let (_, persisted, _) =
-            tunnet_core::load_agent(&paths, policy).map_err(Error::from_anyhow)?;
 
         let hostname = cfg
             .hostname
@@ -200,7 +234,7 @@ impl TunnetNode {
             hostname,
             kind: "sdk",
             agent_version: env!("CARGO_PKG_VERSION"),
-            advertise_datagram_alpn: false,
+            advertise_datagram_alpn: cfg.advertise_datagram_alpn,
             ..Default::default()
         };
 
@@ -288,6 +322,7 @@ impl TunnetNode {
     ) -> Result<Self> {
         // SDK coordinator owns managed control explicitly when present.
         // Direct-only builds have no control transport at all.
+        let advertise_datagram_alpn = core_cfg.advertise_datagram_alpn;
         #[cfg(not(feature = "managed"))]
         let _ = poll_secs;
         #[cfg(feature = "managed")]
@@ -318,7 +353,7 @@ impl TunnetNode {
         let control_driver: Option<tokio::task::JoinHandle<()>> = None;
         let node = Arc::new(node);
         let (tx, rx) = mpsc::channel(64);
-        let router = spawn_stream_acceptor(node.clone(), tx);
+        let router = spawn_stream_acceptor(node.clone(), tx, advertise_datagram_alpn);
         Ok(Self {
             inner: Arc::new(NodeInner::Coordinator {
                 node,
@@ -431,6 +466,35 @@ impl TunnetNode {
                 }
             }
         }
+    }
+
+    /// Dial `tunnet/tunnel/1` to every known peer so agent keep-alive can mark this
+    /// SDK node connected. Safe to call repeatedly; failures are returned as a count.
+    ///
+    /// Fargate has no TUN, so peers never send overlay packets here. Without this
+    /// outbound poke the coordinator shows the node as suspended even while
+    /// [`Self::open_stream`] works.
+    pub async fn warm_datagram_tunnels(&self) -> usize {
+        let NodeInner::Coordinator { node, .. } = &*self.inner else {
+            return 0;
+        };
+        let self_hex = node.endpoint_id_hex();
+        let mut ok = 0usize;
+        for p in node.routes.peers() {
+            if p.endpoint_hex == self_hex {
+                continue;
+            }
+            match node.tunnel_pool.get(p.endpoint).await {
+                Ok(_) => {
+                    ok += 1;
+                    tracing::debug!(peer = %p.hostname, "warmed datagram tunnel");
+                }
+                Err(e) => {
+                    tracing::debug!(peer = %p.hostname, error = %e, "warm datagram tunnel failed");
+                }
+            }
+        }
+        ok
     }
 
     /// Take the inbound stream listener (once).
@@ -606,9 +670,41 @@ fn resolve_peer(node: &CoreNode, host: &str) -> Option<Arc<tunnet_core::PeerInfo
         .or_else(|| node.routes.lookup_endpoint(host))
 }
 
+/// Accept `tunnet/tunnel/1` without a TUN: adopt into the datagram pool and drain
+/// payloads so agent keep-alive stays connected.
+#[derive(Clone)]
+struct DatagramKeepAliveHandler {
+    pool: tunnet_core::ConnPool,
+}
+
+impl std::fmt::Debug for DatagramKeepAliveHandler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DatagramKeepAliveHandler")
+            .finish_non_exhaustive()
+    }
+}
+
+impl iroh::protocol::ProtocolHandler for DatagramKeepAliveHandler {
+    async fn accept(
+        &self,
+        conn: iroh::endpoint::Connection,
+    ) -> std::result::Result<(), iroh::protocol::AcceptError> {
+        let peer = conn.remote_id();
+        if !self.pool.adopt(peer, conn.clone()).await {
+            tracing::debug!(%peer, "datagram keep-alive accept lost tie-break");
+            conn.close(0u32.into(), b"tie_break");
+            return Ok(());
+        }
+        tracing::debug!(%peer, "accepted datagram ALPN (no TUN; drain only)");
+        while conn.read_datagram().await.is_ok() {}
+        Ok(())
+    }
+}
+
 fn spawn_stream_acceptor(
     node: Arc<CoreNode>,
     inbound_tx: mpsc::Sender<InboundConnection>,
+    advertise_datagram_alpn: bool,
 ) -> iroh::protocol::Router {
     use iroh::protocol::Router;
     use tunnet_core::StreamProtocolHandler;
@@ -618,6 +714,15 @@ fn spawn_stream_acceptor(
         let tx = inbound_tx.clone();
         let routes = routes.clone();
         Box::pin(async move {
+            if accepted.header.host == tunnet_core::ping::PING_HOST {
+                let _ = tunnet_core::ping::handle_inbound_ping(
+                    &accepted.header,
+                    accepted.send,
+                    accepted.recv,
+                )
+                .await;
+                return;
+            }
             let peer = routes
                 .lookup_endpoint(&accepted.peer_hex)
                 .map(|p| Peer::from_peer_info(&p))
@@ -634,10 +739,19 @@ fn spawn_stream_acceptor(
         })
     });
 
-    let builder = Router::builder(node.endpoint.clone()).accept(
+    let mut builder = Router::builder(node.endpoint.clone()).accept(
         tunnet_core::TUNNEL_STREAM_ALPN,
         StreamProtocolHandler::new(handler),
     );
+
+    if advertise_datagram_alpn {
+        builder = builder.accept(
+            tunnet_common::TUNNEL_ALPN,
+            DatagramKeepAliveHandler {
+                pool: node.tunnel_pool.clone(),
+            },
+        );
+    }
 
     #[cfg(feature = "send")]
     let builder = {
@@ -698,4 +812,162 @@ fn spawn_stream_acceptor(
 
     tracing::info!("SDK unified ALPN acceptor started");
     builder.spawn()
+}
+
+#[cfg(test)]
+mod load_tests {
+    use super::{Error, load_persisted};
+    use tunnet_core::{
+        AgentIdentity, ManagedState, PersistedState, SealPolicy, StatePaths, persist_agent,
+    };
+
+    fn plain_policy() -> SealPolicy {
+        SealPolicy {
+            allow_encrypt: false,
+        }
+    }
+
+    fn temp_paths() -> (tempfile_dir::Guard, StatePaths) {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static N: AtomicU32 = AtomicU32::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("tunnet-sdk-load-{n}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let paths = StatePaths::from_dir(dir.clone());
+        (tempfile_dir::Guard(dir), paths)
+    }
+
+    mod tempfile_dir {
+        pub struct Guard(pub std::path::PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+    }
+
+    fn managed() -> PersistedState {
+        PersistedState::Managed(ManagedState {
+            control_url: "http://127.0.0.1:9".into(),
+            network_name: "lab".into(),
+            network_id: uuid::Uuid::nil(),
+            organization_id: "org".into(),
+            enrolled_at: jiff::Timestamp::from_second(1_700_000_000).expect("timestamp"),
+            management_url: None,
+            dashboard_url: None,
+            local_ui: Default::default(),
+        })
+    }
+
+    fn assert_public(msg: &str, banned: &[&str]) {
+        for secret in banned {
+            assert!(!msg.contains(secret), "error text contains a secret value");
+        }
+        let mut run = 0;
+        for c in msg.chars() {
+            if c.is_ascii_hexdigit() {
+                run += 1;
+                assert!(run < 16, "error text contains a hex run");
+            } else {
+                run = 0;
+            }
+        }
+    }
+
+    fn must_fail(
+        result: Result<(AgentIdentity, PersistedState, tunnet_core::SealTier), Error>,
+    ) -> Error {
+        match result {
+            Ok(_) => panic!("expected load to fail"),
+            Err(err) => err,
+        }
+    }
+
+    #[test]
+    fn no_state_is_not_enrolled() {
+        let (_guard, paths) = temp_paths();
+        let err = must_fail(load_persisted(&paths, plain_policy()));
+        assert!(matches!(err, Error::NotEnrolled), "{err}");
+        assert!(err.to_string().contains("no persisted identity"));
+    }
+
+    #[test]
+    fn plaintext_roundtrip_keeps_the_seed() {
+        let (_guard, paths) = temp_paths();
+        let id = AgentIdentity::generate();
+        persist_agent(&paths, &id, managed(), plain_policy()).expect("persist");
+        let (loaded, _, tier) = load_persisted(&paths, plain_policy()).expect("load");
+        assert_eq!(tier, tunnet_core::SealTier::Plaintext);
+        assert_eq!(loaded.secret_bytes, id.secret_bytes);
+    }
+
+    #[test]
+    fn missing_meta_names_the_file() {
+        let (_guard, paths) = temp_paths();
+        let id = AgentIdentity::generate();
+        persist_agent(&paths, &id, managed(), plain_policy()).expect("persist");
+        std::fs::remove_file(paths.secrets_meta_file()).expect("remove meta");
+        let err = must_fail(load_persisted(&paths, plain_policy()));
+        let msg = err.to_string();
+        assert!(matches!(err, Error::StateLoad(_)), "{msg}");
+        assert!(msg.contains("state.enc.meta"), "{msg}");
+        assert!(msg.contains("failed to read"), "{msg}");
+        assert_public(&msg, &[&hex_encode(&id.secret_bytes)]);
+    }
+
+    #[test]
+    fn bad_wrap_is_state_load() {
+        let (_guard, paths) = temp_paths();
+        let id = AgentIdentity::generate();
+        persist_agent(&paths, &id, managed(), plain_policy()).expect("persist");
+        std::fs::write(
+            paths.secrets_meta_file(),
+            r#"{"version":2,"tier":"derived","salt_hex":"00112233445566778899aabbccddeeff","wrapped_dek_hex":"00"}"#,
+        )
+        .expect("meta");
+        let err = must_fail(load_persisted(&paths, plain_policy()));
+        let msg = err.to_string();
+        assert!(matches!(err, Error::StateLoad(_)), "{msg}");
+        assert!(msg.contains("wrapped DEK"), "{msg}");
+        assert_public(
+            &msg,
+            &[
+                &hex_encode(&id.secret_bytes),
+                "00112233445566778899aabbccddeeff",
+            ],
+        );
+    }
+
+    #[test]
+    fn missing_network_id_is_state_load() {
+        let (_guard, paths) = temp_paths();
+        let id = AgentIdentity::generate();
+        persist_agent(&paths, &id, managed(), plain_policy()).expect("persist");
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(paths.state_file()).expect("read"))
+                .expect("json");
+        value.as_object_mut().expect("object").remove("network_id");
+        std::fs::write(
+            paths.state_file(),
+            serde_json::to_vec(&value).expect("bytes"),
+        )
+        .expect("write");
+        let err = must_fail(load_persisted(&paths, plain_policy()));
+        let msg = err.to_string();
+        assert!(matches!(err, Error::StateLoad(_)), "{msg}");
+        assert!(msg.contains("does not match PersistedState"), "{msg}");
+        assert!(msg.contains("missing field `network_id`"), "{msg}");
+        assert_public(&msg, &[&hex_encode(&id.secret_bytes)]);
+    }
+
+    fn hex_encode(bytes: &[u8]) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for byte in bytes {
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0xf) as usize] as char);
+        }
+        out
+    }
 }

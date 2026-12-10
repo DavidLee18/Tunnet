@@ -1,6 +1,10 @@
 //! Inbound stream acceptor: TCP-proxy to the destination in the stream header.
 //! Used when a client opens a stream to a subnet/hostname-route target via this gateway.
+//!
+//! Direct SDK `open_stream("picwmc", 443)` sends this node's mesh hostname in the header.
+//! That is not a LAN/hostname-route advertisement; map it (and loopback) to `127.0.0.1`.
 
+use std::net::Ipv4Addr;
 use std::sync::Arc;
 
 use tokio::net::TcpStream;
@@ -27,7 +31,7 @@ pub fn stream_handler(routes: RoutingTable, acl: AclEngine) -> StreamHandler {
 fn authorize_stream(
     acl: &AclEngine,
     peer_hex: &str,
-    dst_ip: Option<std::net::Ipv4Addr>,
+    dst_ip: Option<Ipv4Addr>,
     dst_port: u16,
 ) -> bool {
     let flow = FlowContext {
@@ -38,6 +42,41 @@ fn authorize_stream(
         src_posture_ok: true,
     };
     acl.allow_flow(&flow, peer_hex)
+}
+
+/// TCP connect host for an inbound stream header, or `None` to refuse.
+///
+/// The address is where this gateway dials. The optional IP is the destination
+/// the ACL evaluates.
+#[cfg(test)]
+pub(crate) fn resolve_connect_host(host: &str, routes: &RoutingTable) -> Option<String> {
+    resolve_stream_target(host, routes).map(|(connect_host, _)| connect_host)
+}
+
+fn resolve_stream_target(host: &str, routes: &RoutingTable) -> Option<(String, Option<Ipv4Addr>)> {
+    if routes.is_local_stream_target(host) {
+        return Some(("127.0.0.1".into(), Some(Ipv4Addr::LOCALHOST)));
+    }
+    if let Ok(ip) = host.parse::<Ipv4Addr>() {
+        if routes.is_advertised_destination(&ip) {
+            return Some((host.to_string(), Some(ip)));
+        }
+        return None;
+    }
+    if let Some(info) = routes.lookup_hostname_route(host) {
+        if !routes.is_advertised_hostname(host) {
+            return None;
+        }
+        return Some(if let Some(target) = info.target_ip {
+            (target.to_string(), Some(target))
+        } else {
+            (host.to_string(), None)
+        });
+    }
+    if routes.is_advertised_hostname(host) {
+        return Some((host.to_string(), None));
+    }
+    None
 }
 
 async fn handle_accepted(accepted: AcceptedStream, routes: &RoutingTable, acl: &AclEngine) {
@@ -51,25 +90,7 @@ async fn handle_accepted(accepted: AcceptedStream, routes: &RoutingTable, acl: &
         return;
     }
 
-    let (connect_host, dst_ip) = if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
-        if !routes.is_advertised_destination(&ip) {
-            tracing::warn!(%peer_hex, %host, port, "refusing stream: destination not routable here");
-            return;
-        }
-        (host.clone(), Some(ip))
-    } else if let Some(info) = routes.lookup_hostname_route(&host) {
-        if !routes.is_advertised_hostname(&host) {
-            tracing::warn!(%peer_hex, %host, port, "refusing stream: not our hostname route");
-            return;
-        }
-        if let Some(target) = info.target_ip {
-            (target.to_string(), Some(target))
-        } else {
-            (host.clone(), None)
-        }
-    } else if routes.is_advertised_hostname(&host) {
-        (host.clone(), None)
-    } else {
+    let Some((connect_host, dst_ip)) = resolve_stream_target(&host, routes) else {
         tracing::warn!(%peer_hex, %host, port, "refusing stream: destination not routable here");
         return;
     };
@@ -101,11 +122,12 @@ async fn handle_accepted(accepted: AcceptedStream, routes: &RoutingTable, acl: &
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::Ipv4Addr;
     use tunnet_common::policy::{
         Action, DefaultAction, IcmpPolicy, PolicyBundle, PolicyRule, PortRange,
         Protocol as PolProto, RuleScope, Selector,
     };
+    use tunnet_common::{DeviceProfile, DnsConfig, PeerEntry};
+    use uuid::Uuid;
 
     fn engine_with(src: Selector, dst: Selector, rule_port: u16) -> AclEngine {
         let routes = RoutingTable::new();
@@ -174,5 +196,68 @@ mod tests {
             Some(Ipv4Addr::new(192, 168, 1, 7)),
             443
         ));
+    }
+
+    fn peer(endpoint: &str, ip: &str, hostname: &str) -> PeerEntry {
+        PeerEntry {
+            ip: ip.parse().unwrap(),
+            endpoint_id: endpoint.to_string(),
+            hostname: hostname.to_string(),
+            tags: vec![],
+            ssh_host_key: None,
+        }
+    }
+
+    fn picwmc_table() -> RoutingTable {
+        let table = RoutingTable::new();
+        let self_id = "a".repeat(64);
+        table.replace(
+            &[
+                peer(&self_id, "100.92.231.93", "picwmc"),
+                peer(&"b".repeat(64), "100.105.214.184", "brcwmc"),
+            ],
+            &[],
+            &[],
+            &[],
+            &DeviceProfile::default(),
+            &DnsConfig::default(),
+            "lav",
+            Uuid::nil(),
+            &self_id,
+            1,
+        );
+        table
+    }
+
+    #[test]
+    fn sdk_open_stream_to_own_hostname_is_loopback() {
+        let table = picwmc_table();
+        assert_eq!(
+            resolve_connect_host("picwmc", &table).as_deref(),
+            Some("127.0.0.1")
+        );
+        assert_eq!(
+            resolve_connect_host("picwmc.lav.tunnet", &table).as_deref(),
+            Some("127.0.0.1")
+        );
+        assert_eq!(
+            resolve_connect_host("100.92.231.93", &table).as_deref(),
+            Some("127.0.0.1")
+        );
+        assert_eq!(
+            resolve_connect_host("127.0.0.1", &table).as_deref(),
+            Some("127.0.0.1")
+        );
+        assert_eq!(
+            resolve_connect_host("localhost", &table).as_deref(),
+            Some("127.0.0.1")
+        );
+    }
+
+    #[test]
+    fn other_mesh_hostname_is_refused() {
+        let table = picwmc_table();
+        assert_eq!(resolve_connect_host("brcwmc", &table), None);
+        assert_eq!(resolve_connect_host("8.8.8.8", &table), None);
     }
 }

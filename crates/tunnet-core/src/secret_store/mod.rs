@@ -38,6 +38,28 @@ use crate::state::{CliAuthTokens, StatePaths};
 const PAYLOAD_VERSION: u32 = 2;
 const META_VERSION: u32 = 2;
 
+/// Seal metadata version the loader will not open.
+///
+/// Versions 1 and [`META_VERSION`] decrypt in place. Anything else, including 0
+/// and every version above [`META_VERSION`], is this error. The meta file is
+/// not rewritten.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnsupportedSealMetaVersion {
+    pub version: u32,
+}
+
+impl std::fmt::Display for UnsupportedSealMetaVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "unsupported seal metadata version {} (supported: 1 and {META_VERSION}); reset or re-enroll to create new sealed state",
+            self.version
+        )
+    }
+}
+
+impl std::error::Error for UnsupportedSealMetaVersion {}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SealTier {
@@ -234,6 +256,8 @@ pub fn load_secrets(paths: &StatePaths) -> anyhow::Result<(AgentSecrets, SealTie
         );
     }
 
+    // Versions 1 and 2 both unwrap in place. A successful load does not rewrite
+    // `state.enc.meta`, so a v1 file stays readable by the writer that produced it.
     validate_meta(&meta)?;
     refuse_android_derived(meta.tier)?;
     let dek = resolve_dek(&meta).with_context(|| {
@@ -356,14 +380,14 @@ fn android_refuses_derived_tier(tier: SealTier) -> Result<(), SealError> {
     Ok(())
 }
 
-fn validate_meta(meta: &SealMeta) -> anyhow::Result<()> {
-    if meta.version != META_VERSION {
-        bail!(
-            "unsupported seal metadata version {} (supported: {META_VERSION}); reset or re-enroll to create new sealed state",
-            meta.version
-        );
+fn validate_meta(meta: &SealMeta) -> Result<(), UnsupportedSealMetaVersion> {
+    if meta.version == 1 || meta.version == META_VERSION {
+        Ok(())
+    } else {
+        Err(UnsupportedSealMetaVersion {
+            version: meta.version,
+        })
     }
-    Ok(())
 }
 
 fn resolve_dek(meta: &SealMeta) -> anyhow::Result<[u8; 32]> {
@@ -684,18 +708,41 @@ mod tests {
     }
 
     #[test]
-    fn old_metadata_is_rejected_without_compatibility_fallback() {
-        let meta = SealMeta {
-            version: META_VERSION - 1,
-            tier: SealTier::Derived,
-            salt_hex: Some(hex::encode(random_salt())),
-            wrapped_dek_hex: Some("00".into()),
-            dek_hex: None,
-        };
+    fn seal_meta_v1_and_v2_pass_the_version_gate() {
+        for version in [1, META_VERSION] {
+            let meta = SealMeta {
+                version,
+                tier: SealTier::Plaintext,
+                salt_hex: None,
+                wrapped_dek_hex: None,
+                dek_hex: Some("22".repeat(32)),
+            };
+            validate_meta(&meta).unwrap();
+        }
+    }
 
-        let error = validate_meta(&meta).unwrap_err().to_string();
-        assert!(error.contains("unsupported seal metadata version 1"));
-        assert!(error.contains("reset or re-enroll"));
+    #[test]
+    fn unknown_seal_meta_versions_are_typed_errors() {
+        let dek = "11".repeat(32);
+        for version in [0, 3, 99] {
+            let meta = SealMeta {
+                version,
+                tier: SealTier::Plaintext,
+                salt_hex: None,
+                wrapped_dek_hex: None,
+                dek_hex: Some(dek.clone()),
+            };
+            let err = validate_meta(&meta).unwrap_err();
+            assert_eq!(err.version, version);
+            let msg = err.to_string();
+            assert!(
+                msg.contains(&format!("unsupported seal metadata version {version}")),
+                "{msg}"
+            );
+            assert!(msg.contains("supported: 1 and 2"), "{msg}");
+            assert!(msg.contains("reset or re-enroll"), "{msg}");
+            assert_public(&msg, &[&dek]);
+        }
     }
 
     static SEALER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

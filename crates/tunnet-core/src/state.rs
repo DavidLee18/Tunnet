@@ -296,6 +296,9 @@ impl PersistedState {
         let file = paths.state_file();
         let bytes =
             std::fs::read(&file).with_context(|| format!("failed to read {}", file.display()))?;
+        if direct_state_missing_genesis(&bytes) {
+            return Err(DirectStateWithoutGenesis { path: file }.into());
+        }
         match crate::de_error::parse_slice(
             &bytes,
             &file,
@@ -443,6 +446,46 @@ impl PersistedState {
             }
         }
     }
+}
+
+/// A Direct `state.json` row has no `genesis` object.
+///
+/// The loader does not synthesize one. Re-enroll that network.
+#[derive(Debug)]
+pub struct DirectStateWithoutGenesis {
+    pub path: std::path::PathBuf,
+}
+
+impl std::fmt::Display for DirectStateWithoutGenesis {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "direct state ({}) is missing genesis; re-enroll, this file is not migrated",
+            self.path.display()
+        )
+    }
+}
+
+impl std::error::Error for DirectStateWithoutGenesis {}
+
+fn direct_state_missing_genesis(bytes: &[u8]) -> bool {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return false;
+    };
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    if obj.get("mode").and_then(|mode| mode.as_str()) != Some("direct") {
+        return false;
+    }
+    let Some(rows) = obj.get("networks").and_then(|nets| nets.as_array()) else {
+        return false;
+    };
+    rows.iter().any(|row| {
+        row.as_object().is_none_or(|fields| {
+            matches!(fields.get("genesis"), None | Some(serde_json::Value::Null))
+        })
+    })
 }
 
 type FieldCheck = fn(&serde_json::Value) -> bool;

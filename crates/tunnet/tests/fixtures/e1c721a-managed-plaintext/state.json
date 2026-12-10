@@ -1,0 +1,15 @@
+{
+  "mode": "managed",
+  "control_url": "http://127.0.0.1:9",
+  "network_name": "lab",
+  "network_id": "00000000-0000-0000-0000-000000000000",
+  "organization_id": "org",
+  "enrolled_at": "2023-11-14T22:13:20Z",
+  "local_ui": {
+    "enabled": true,
+    "allow_disconnect": true,
+    "allow_serve": true,
+    "allow_tunnel": true,
+    "allow_self_tags": true
+  }
+}

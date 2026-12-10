@@ -4,6 +4,7 @@ pub mod cloud_relay_meter;
 #[cfg(feature = "managed")]
 pub mod control;
 pub mod coordinator;
+mod de_error;
 pub mod direct;
 #[cfg(feature = "dns")]
 pub mod dns;
@@ -43,8 +44,8 @@ pub use cloud_relay_meter::CloudRelayMeter;
 pub use effective_config::{EffectiveAgentConfigState, EffectiveConfigStore};
 pub use secret_store::{
     AgentSecrets, NetworkSecrets, PlatformSealer, SealError, SealErrorKind, SealPolicy, SealTier,
-    clear_platform_sealer, load_agent, load_relay_auth, persist_agent, set_platform_sealer,
-    store_relay_auth,
+    UnsupportedSealMetaVersion, clear_platform_sealer, load_agent, load_relay_auth, persist_agent,
+    set_platform_sealer, store_relay_auth,
 };
 
 pub use acl::{AclEngine, SelfIdentity};
@@ -63,7 +64,10 @@ pub use routing::{PeerInfo, RoutingTable};
 pub use send::{SendConfig, SendManager, TransferDirection, TransferRecord, TransferStatus};
 #[cfg(feature = "serve")]
 pub use serve::{ServeAcl, ServeManager};
-pub use state::{CliAuthTokens, DirectState, ManagedState, NodeMode, PersistedState, StatePaths};
+pub use state::{
+    CliAuthTokens, DirectState, DirectStateWithoutGenesis, ManagedState, NodeMode, PersistedState,
+    StatePaths,
+};
 pub use stream::{
     StreamHandler, StreamProtocolHandler, TUNNEL_STREAM_ALPN, dial_stream, serve_stream_connection,
 };

@@ -1,0 +1,18 @@
+{
+  "mode": "direct",
+  "networks": [
+    {
+      "network_name": "lab",
+      "topic_hash": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+      "network_id": "00000000-0000-0000-0000-000000000000",
+      "coordinator": false,
+      "open": false,
+      "assigned_ipv4": "100.64.0.2",
+      "collision_index": 0,
+      "hostname": "picwmc",
+      "network_epoch": 0,
+      "auto_accept_firewall": false,
+      "created_at": "2023-11-14T22:13:20Z"
+    }
+  ]
+}

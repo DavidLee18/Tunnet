@@ -38,6 +38,28 @@ use crate::state::{CliAuthTokens, StatePaths};
 const PAYLOAD_VERSION: u32 = 2;
 const META_VERSION: u32 = 2;
 
+/// Seal metadata version the loader will not open.
+///
+/// Versions 1 and [`META_VERSION`] decrypt in place. Anything else, including 0
+/// and every version above [`META_VERSION`], is this error. The meta file is
+/// not rewritten.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnsupportedSealMetaVersion {
+    pub version: u32,
+}
+
+impl std::fmt::Display for UnsupportedSealMetaVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "unsupported seal metadata version {} (supported: 1 and {META_VERSION}); reset or re-enroll to create new sealed state",
+            self.version
+        )
+    }
+}
+
+impl std::error::Error for UnsupportedSealMetaVersion {}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SealTier {
@@ -185,7 +207,16 @@ fn seal_secrets(
         auth: secrets.auth.clone(),
         relay_auth: secrets.relay_auth.clone(),
     };
-    let plain = serde_json::to_vec(&payload).context("serialize sensitive payload")?;
+    write_sensitive(paths, &payload, tier)
+}
+
+fn write_sensitive(
+    paths: &StatePaths,
+    payload: &SensitivePayload,
+    tier: SealTier,
+) -> anyhow::Result<SealTier> {
+    paths.ensure()?;
+    let plain = serde_json::to_vec(payload).context("serialize sensitive payload")?;
 
     let mut dek = Key::<Aes256Gcm>::generate();
     let meta = dek_meta(tier, dek.as_slice())?;
@@ -213,37 +244,59 @@ fn seal_secrets(
 
 /// Load and decrypt secrets from `state.enc`.
 pub fn load_secrets(paths: &StatePaths) -> anyhow::Result<(AgentSecrets, SealTier)> {
-    let meta_bytes = std::fs::read(paths.secrets_meta_file())
-        .with_context(|| format!("read {}", paths.secrets_meta_file().display()))?;
-    let meta: SealMeta = serde_json::from_slice(&meta_bytes).context("parse state.enc.meta")?;
-    let blob = std::fs::read(paths.secrets_file())
-        .with_context(|| format!("read {}", paths.secrets_file().display()))?;
+    let meta: SealMeta =
+        crate::de_error::read_json(&paths.secrets_meta_file(), "failed to parse state.enc.meta")?;
+    let enc_path = paths.secrets_file();
+    let blob = std::fs::read(&enc_path)
+        .with_context(|| format!("failed to read {}", enc_path.display()))?;
     if blob.len() < 12 + 16 {
-        bail!("state.enc too short");
+        bail!(
+            "failed to decrypt {}: ciphertext too short",
+            enc_path.display()
+        );
     }
 
+    // Versions 1 and 2 both unwrap in place. A successful load does not rewrite
+    // `state.enc.meta`, so a v1 file stays readable by the writer that produced it.
     validate_meta(&meta)?;
     refuse_android_derived(meta.tier)?;
-    let dek = resolve_dek(&meta)?;
+    let dek = resolve_dek(&meta).with_context(|| {
+        format!(
+            "failed to unwrap DEK for {}",
+            paths.secrets_meta_file().display()
+        )
+    })?;
     let dek = Zeroizing::new(dek);
     let cipher =
         Aes256Gcm::new_from_slice(dek.as_slice()).map_err(|_| anyhow::anyhow!("invalid DEK"))?;
     let nonce = nonce_from_bytes(&blob[..12])?;
-    let plain = cipher
-        .decrypt(&nonce, &blob[12..])
-        .map_err(|_| anyhow::anyhow!("failed to decrypt state.enc (wrong machine or corrupt?)"))?;
+    let plain = cipher.decrypt(&nonce, &blob[12..]).map_err(|_| {
+        anyhow::anyhow!(
+            "failed to decrypt {}: wrong key or corrupt ciphertext",
+            enc_path.display()
+        )
+    })?;
     let payload: SensitivePayload =
-        serde_json::from_slice(&plain).context("parse decrypted sensitive payload")?;
+        crate::de_error::parse_slice(&plain, &enc_path, "failed to parse decrypted state.enc")?;
     if payload.version != PAYLOAD_VERSION {
-        bail!("unsupported sensitive payload version {}", payload.version);
+        bail!(
+            "unsupported sensitive payload version {} (expected {PAYLOAD_VERSION}) in {}",
+            payload.version,
+            enc_path.display()
+        );
     }
-    let seed = hex::decode(&payload.identity_seed_hex).context("identity seed hex")?;
+    let seed = hex::decode(&payload.identity_seed_hex)
+        .map_err(|_| anyhow::anyhow!("identity seed is not valid hex in {}", enc_path.display()))?;
     if seed.len() != 32 {
-        bail!("identity seed must be 32 bytes");
+        bail!(
+            "identity seed must be 32 bytes, found {} bytes, in {}",
+            seed.len(),
+            enc_path.display()
+        );
     }
-    let identity_seed = seed
+    let identity_seed: [u8; 32] = seed
         .try_into()
-        .map_err(|_| anyhow::anyhow!("identity seed must be 32 bytes"))?;
+        .map_err(|_| anyhow::anyhow!("identity seed must be 32 bytes, found a different length"))?;
 
     Ok((
         AgentSecrets {
@@ -327,14 +380,14 @@ fn android_refuses_derived_tier(tier: SealTier) -> Result<(), SealError> {
     Ok(())
 }
 
-fn validate_meta(meta: &SealMeta) -> anyhow::Result<()> {
-    if meta.version != META_VERSION {
-        bail!(
-            "unsupported seal metadata version {} (supported: {META_VERSION}); reset or re-enroll to create new sealed state",
-            meta.version
-        );
+fn validate_meta(meta: &SealMeta) -> Result<(), UnsupportedSealMetaVersion> {
+    if meta.version == 1 || meta.version == META_VERSION {
+        Ok(())
+    } else {
+        Err(UnsupportedSealMetaVersion {
+            version: meta.version,
+        })
     }
-    Ok(())
 }
 
 fn resolve_dek(meta: &SealMeta) -> anyhow::Result<[u8; 32]> {
@@ -351,12 +404,13 @@ fn resolve_dek(meta: &SealMeta) -> anyhow::Result<[u8; 32]> {
                 .salt_hex
                 .as_deref()
                 .context("derived tier missing salt")?;
-            let salt = hex::decode(salt_hex).context("salt hex")?;
+            let salt = hex::decode(salt_hex).map_err(|_| anyhow::anyhow!("salt hex is invalid"))?;
             let wrapped_hex = meta
                 .wrapped_dek_hex
                 .as_deref()
                 .context("derived tier missing wrapped_dek")?;
-            let wrapped = hex::decode(wrapped_hex).context("wrapped dek hex")?;
+            let wrapped = hex::decode(wrapped_hex)
+                .map_err(|_| anyhow::anyhow!("wrapped dek hex is invalid"))?;
             let wrap_key = derived::derive_wrap_key(&salt)?;
             unwrap_dek(&wrap_key, &wrapped)
         }
@@ -380,16 +434,17 @@ fn resolve_dek(meta: &SealMeta) -> anyhow::Result<[u8; 32]> {
                 .wrapped_dek_hex
                 .as_deref()
                 .context("tpm tier missing wrapped_dek")?;
-            let wrapped = hex::decode(wrapped_hex).context("wrapped dek hex")?;
+            let wrapped = hex::decode(wrapped_hex)
+                .map_err(|_| anyhow::anyhow!("wrapped dek hex is invalid"))?;
             platform::unwrap_dek_tpm(&wrapped)
         }
     }
 }
 
 fn decode_dek32(hex_str: &str) -> anyhow::Result<[u8; 32]> {
-    let v = hex::decode(hex_str).context("dek hex")?;
+    let v = hex::decode(hex_str).map_err(|_| anyhow::anyhow!("dek hex is invalid"))?;
     if v.len() != 32 {
-        bail!("dek must be 32 bytes");
+        bail!("dek must be 32 bytes, found {} bytes", v.len());
     }
     v.try_into()
         .map_err(|_| anyhow::anyhow!("dek must be 32 bytes"))
@@ -653,18 +708,41 @@ mod tests {
     }
 
     #[test]
-    fn old_metadata_is_rejected_without_compatibility_fallback() {
-        let meta = SealMeta {
-            version: META_VERSION - 1,
-            tier: SealTier::Derived,
-            salt_hex: Some(hex::encode(random_salt())),
-            wrapped_dek_hex: Some("00".into()),
-            dek_hex: None,
-        };
+    fn seal_meta_v1_and_v2_pass_the_version_gate() {
+        for version in [1, META_VERSION] {
+            let meta = SealMeta {
+                version,
+                tier: SealTier::Plaintext,
+                salt_hex: None,
+                wrapped_dek_hex: None,
+                dek_hex: Some("22".repeat(32)),
+            };
+            validate_meta(&meta).unwrap();
+        }
+    }
 
-        let error = validate_meta(&meta).unwrap_err().to_string();
-        assert!(error.contains("unsupported seal metadata version 1"));
-        assert!(error.contains("reset or re-enroll"));
+    #[test]
+    fn unknown_seal_meta_versions_are_typed_errors() {
+        let dek = "11".repeat(32);
+        for version in [0, 3, 99] {
+            let meta = SealMeta {
+                version,
+                tier: SealTier::Plaintext,
+                salt_hex: None,
+                wrapped_dek_hex: None,
+                dek_hex: Some(dek.clone()),
+            };
+            let err = validate_meta(&meta).unwrap_err();
+            assert_eq!(err.version, version);
+            let msg = err.to_string();
+            assert!(
+                msg.contains(&format!("unsupported seal metadata version {version}")),
+                "{msg}"
+            );
+            assert!(msg.contains("supported: 1 and 2"), "{msg}");
+            assert!(msg.contains("reset or re-enroll"), "{msg}");
+            assert_public(&msg, &[&dek]);
+        }
     }
 
     static SEALER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -842,5 +920,217 @@ mod tests {
             Err(err) => err.to_string(),
         };
         assert!(err.contains("state.enc.meta") || err.contains("read"));
+    }
+
+    const SENTINEL: &str = "SentinelSecretValue";
+
+    fn assert_public(msg: &str, banned: &[&str]) {
+        for secret in banned {
+            assert!(!msg.contains(secret), "error text contains a secret value");
+        }
+        let mut run = 0usize;
+        for c in msg.chars() {
+            if c.is_ascii_hexdigit() {
+                run += 1;
+                assert!(run < 16, "error text contains a hex run");
+            } else {
+                run = 0;
+            }
+        }
+    }
+
+    fn plain_policy() -> SealPolicy {
+        SealPolicy {
+            allow_encrypt: false,
+        }
+    }
+
+    fn managed(name: &str) -> crate::state::PersistedState {
+        use crate::state::{ManagedState, PersistedState};
+        PersistedState::Managed(ManagedState {
+            control_url: "http://127.0.0.1:9".into(),
+            network_name: name.into(),
+            network_id: Uuid::nil(),
+            organization_id: "org".into(),
+            enrolled_at: jiff::Timestamp::from_second(1_700_000_000).unwrap(),
+            management_url: None,
+            dashboard_url: None,
+            local_ui: Default::default(),
+        })
+    }
+
+    fn err_of(paths: &StatePaths) -> String {
+        match load_agent(paths, plain_policy()) {
+            Ok(_) => panic!("expected load_agent to fail"),
+            Err(err) => format!("{err:#}"),
+        }
+    }
+
+    #[test]
+    fn missing_network_id_names_the_field() {
+        let (_tmp, paths) = test_paths();
+        let id = AgentIdentity::generate();
+        persist_agent(&paths, &id, managed(SENTINEL), plain_policy()).unwrap();
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(paths.state_file()).unwrap()).unwrap();
+        value.as_object_mut().unwrap().remove("network_id");
+        std::fs::write(paths.state_file(), serde_json::to_vec(&value).unwrap()).unwrap();
+        let msg = err_of(&paths);
+        assert!(msg.contains("does not match PersistedState"), "{msg}");
+        assert!(msg.contains("state.json"), "{msg}");
+        assert!(msg.contains("missing field `network_id`"), "{msg}");
+        assert_public(&msg, &[SENTINEL, &hex::encode(id.secret_bytes)]);
+    }
+
+    #[test]
+    fn invalid_field_value_is_not_echoed() {
+        let (_tmp, paths) = test_paths();
+        let id = AgentIdentity::generate();
+        persist_agent(&paths, &id, managed("lab"), plain_policy()).unwrap();
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(paths.state_file()).unwrap()).unwrap();
+        value["enrolled_at"] = serde_json::Value::String(SENTINEL.into());
+        std::fs::write(paths.state_file(), serde_json::to_vec(&value).unwrap()).unwrap();
+        let msg = err_of(&paths);
+        assert!(msg.contains("does not match PersistedState"), "{msg}");
+        assert!(msg.contains("enrolled_at"), "{msg}");
+        assert_public(&msg, &[SENTINEL, &hex::encode(id.secret_bytes)]);
+    }
+
+    #[test]
+    fn payload_version_reports_the_found_version() {
+        let (_tmp, paths) = test_paths();
+        let seed_hex = "ab".repeat(32);
+        let payload = SensitivePayload {
+            version: 3,
+            identity_seed_hex: seed_hex.clone(),
+            networks: BTreeMap::new(),
+            auth: None,
+            relay_auth: BTreeMap::new(),
+        };
+        write_sensitive(&paths, &payload, SealTier::Plaintext).unwrap();
+        std::fs::write(
+            paths.state_file(),
+            serde_json::to_vec(&managed("lab")).unwrap(),
+        )
+        .unwrap();
+        let msg = err_of(&paths);
+        assert!(
+            msg.contains("unsupported sensitive payload version 3"),
+            "{msg}"
+        );
+        assert!(msg.contains("expected 2"), "{msg}");
+        assert!(msg.contains("state.enc"), "{msg}");
+        assert_public(&msg, &[&seed_hex]);
+    }
+
+    #[test]
+    fn short_seed_reports_length_only() {
+        let (_tmp, paths) = test_paths();
+        let seed_hex = "cd".repeat(31);
+        let payload = SensitivePayload {
+            version: PAYLOAD_VERSION,
+            identity_seed_hex: seed_hex.clone(),
+            networks: BTreeMap::new(),
+            auth: None,
+            relay_auth: BTreeMap::new(),
+        };
+        write_sensitive(&paths, &payload, SealTier::Plaintext).unwrap();
+        std::fs::write(
+            paths.state_file(),
+            serde_json::to_vec(&managed("lab")).unwrap(),
+        )
+        .unwrap();
+        let msg = err_of(&paths);
+        assert!(msg.contains("found 31 bytes"), "{msg}");
+        assert!(msg.contains("32 bytes"), "{msg}");
+        assert_public(&msg, &[&seed_hex]);
+    }
+
+    #[test]
+    fn corrupt_ciphertext_is_a_decrypt_error() {
+        let (_tmp, paths) = test_paths();
+        let id = AgentIdentity::generate();
+        persist_agent(&paths, &id, managed("lab"), plain_policy()).unwrap();
+        let mut blob = std::fs::read(paths.secrets_file()).unwrap();
+        let last = blob.len() - 1;
+        blob[last] ^= 0xff;
+        std::fs::write(paths.secrets_file(), &blob).unwrap();
+        let msg = err_of(&paths);
+        assert!(msg.contains("failed to decrypt"), "{msg}");
+        assert!(msg.contains("state.enc"), "{msg}");
+        assert!(!msg.contains("state.enc.meta"), "{msg}");
+        assert_public(&msg, &[&hex::encode(id.secret_bytes), &hex::encode(&blob)]);
+    }
+
+    #[test]
+    fn unknown_tier_names_the_token() {
+        let (_tmp, paths) = test_paths();
+        let id = AgentIdentity::generate();
+        persist_agent(&paths, &id, managed("lab"), plain_policy()).unwrap();
+        let meta = r#"{"version":1,"tier":"qwerty"}"#;
+        std::fs::write(paths.secrets_meta_file(), meta).unwrap();
+        let msg = err_of(&paths);
+        assert!(msg.contains("failed to parse state.enc.meta"), "{msg}");
+        assert!(msg.contains("unknown tier `qwerty`"), "{msg}");
+        assert_public(&msg, &[&hex::encode(id.secret_bytes)]);
+    }
+
+    #[test]
+    fn unknown_tier_hex_is_redacted() {
+        let (_tmp, paths) = test_paths();
+        let id = AgentIdentity::generate();
+        persist_agent(&paths, &id, managed("lab"), plain_policy()).unwrap();
+        let dek = "ab".repeat(32);
+        let meta = format!(r#"{{"version":1,"tier":"{dek}"}}"#);
+        std::fs::write(paths.secrets_meta_file(), &meta).unwrap();
+        let msg = err_of(&paths);
+        assert!(msg.contains("unknown tier (redacted)"), "{msg}");
+        assert_public(&msg, &[&dek, &hex::encode(id.secret_bytes)]);
+    }
+
+    #[test]
+    fn meta_syntax_error_does_not_echo_the_body() {
+        let (_tmp, paths) = test_paths();
+        let id = AgentIdentity::generate();
+        persist_agent(&paths, &id, managed("lab"), plain_policy()).unwrap();
+        std::fs::write(paths.secrets_meta_file(), format!("not-json {SENTINEL}")).unwrap();
+        let msg = err_of(&paths);
+        assert!(msg.contains("failed to parse state.enc.meta"), "{msg}");
+        assert!(msg.contains("invalid JSON"), "{msg}");
+        assert_public(&msg, &[SENTINEL, &hex::encode(id.secret_bytes)]);
+    }
+
+    #[test]
+    fn missing_meta_is_a_read_error() {
+        let (_tmp, paths) = test_paths();
+        let id = AgentIdentity::generate();
+        persist_agent(&paths, &id, managed("lab"), plain_policy()).unwrap();
+        std::fs::remove_file(paths.secrets_meta_file()).unwrap();
+        let msg = err_of(&paths);
+        assert!(msg.contains("failed to read"), "{msg}");
+        assert!(msg.contains("state.enc.meta"), "{msg}");
+        assert_public(&msg, &[&hex::encode(id.secret_bytes)]);
+    }
+
+    #[test]
+    fn bad_derived_wrap_names_wrapped_dek() {
+        let (_tmp, paths) = test_paths();
+        let id = AgentIdentity::generate();
+        persist_agent(&paths, &id, managed("lab"), plain_policy()).unwrap();
+        let meta = format!(
+            r#"{{"version":{META_VERSION},"tier":"derived","salt_hex":"00112233445566778899aabbccddeeff","wrapped_dek_hex":"00"}}"#
+        );
+        std::fs::write(paths.secrets_meta_file(), meta).unwrap();
+        let msg = err_of(&paths);
+        assert!(msg.contains("wrapped DEK"), "{msg}");
+        assert!(msg.contains("state.enc.meta"), "{msg}");
+        assert_public(
+            &msg,
+            &[
+                &hex::encode(id.secret_bytes),
+                "00112233445566778899aabbccddeeff",
+            ],
+        );
     }
 }
